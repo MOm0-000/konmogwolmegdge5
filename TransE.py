@@ -1,6 +1,9 @@
 """知识图谱补全实验：TransE，以及三个模型共用的数据、训练和评估流程。"""
 import argparse
 import random
+import subprocess
+import sys
+from time import perf_counter
 from collections import defaultdict
 from pathlib import Path
 
@@ -234,7 +237,7 @@ REFERENCE = {
 }
 
 
-# 原论文 Link Prediction 参数。TransE 未报告 batch size，采用 128；
+# 原论文 Link Prediction 参数。TransE 未报告 batch size，复现采用 1024；
 # TransH 的 epsilon 未明确给出，采用 1e-5。两项均可通过 CLI 覆盖。
 # (dim, lr, margin, norm, batch_size, epochs, C)
 PRESETS = {
@@ -246,11 +249,22 @@ PRESETS = {
     ('TransH', 'FB15k', 'bern'): (100, .005, .25, 2, 4800, 500, 1.),
     ('TransR', 'WN18', 'unif'): (50, .001, 4., 1, 1440, 500, 0.),
     ('TransR', 'FB15k', 'unif'): (50, .001, 1., 1, 4800, 500, 0.),
+    ('TransR', 'WN18', 'bern'): (50, .001, 4., 1, 1440, 500, 0.),
+    ('TransR', 'FB15k', 'bern'): (50, .001, 1., 1, 4800, 500, 0.),
+}
+
+# 默认负采样对应实验指导书中的原论文参考指标。
+DEFAULT_SAMPLING = {
+    ('TransE', 'WN18'): 'unif', ('TransE', 'FB15k'): 'unif',
+    ('TransH', 'WN18'): 'unif', ('TransH', 'FB15k'): 'unif',
+    ('TransR', 'WN18'): 'bern', ('TransR', 'FB15k'): 'unif',
 }
 
 
+
 def checkpoint_path(name, dataset, sampling, dim):
-    return Path('checkpoints_paper') / f'{name}_{dataset}_{sampling}_d{dim}.pt'
+    # 新配置单独保存，避免自动加载旧 batch size 训练的默认权重。
+    return Path('checkpoints_paper') / 'preset_v3' / f'{name}_{dataset}_{sampling}_d{dim}.pt'
 
 
 def run(model_class):
@@ -274,13 +288,24 @@ def run(model_class):
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--valid-every', type=int, default=100)
     parser.add_argument('--log-every', type=int, default=100)
+    parser.add_argument('--patience', type=int, default=None,
+                        help='早停耐心值（验证次数）；TransE 默认 10，其他模型默认 0（关闭）')
     parser.add_argument('--valid-size', type=int, default=0, help='0 表示完整验证集')
     parser.add_argument('--checkpoint', type=Path)
     parser.add_argument('--pretrain', type=Path, help='TransR 使用同维度 TransE 的新版 checkpoint')
     parser.add_argument('--eval-only', action='store_true')
+    parser.add_argument('--config-only', action='store_true', help='仅显示实际配置，不读取数据或训练')
+    parser.add_argument('--pretrain-only', action='store_true', help='仅训练 TransE 权重，不进行测试集评估')
     args = parser.parse_args()
     if args.sampling is None:
-        args.sampling = 'bern' if name == 'TransR' and args.dataset == 'WN18' else 'unif'
+        args.sampling = DEFAULT_SAMPLING[name, args.dataset]
+    if args.patience is None:
+        args.patience = 30 if name == 'TransE' else 0
+    if args.patience < 0:
+        parser.error('patience 不能为负数')
+    if args.pretrain_only and (name != 'TransE' or args.eval_only):
+        parser.error('--pretrain-only 仅用于 TransE 训练')
+    # TransE 的 bern 是额外对照；沿用同数据集的原论文其余超参。
     preset = PRESETS.get((name, args.dataset, args.sampling), PRESETS[(name, args.dataset, 'unif')])
     for key, value in zip(('dim', 'lr', 'margin', 'norm', 'batch_size', 'epochs', 'constraint_weight'), preset):
         if getattr(args, key) is None:
@@ -290,6 +315,14 @@ def run(model_class):
         parser.error('维度、轮数、批大小、负例数和间隔必须为正数')
     if args.lr <= 0 or args.margin <= 0 or args.constraint_weight < 0 or args.epsilon < 0:
         parser.error('学习率和 margin 必须为正，约束系数和 epsilon 不得为负')
+    norm_name = 'L1' if args.norm == 1 else ('L2' if name == 'TransE' else 'L2^2')
+    print(f'Model: {name} | dataset={args.dataset} | device={args.device} | dim={args.dim} | norm={norm_name} | '
+          f'sampling={args.sampling} | margin={args.margin} | SGD lr={args.lr} | seed={args.seed} | '
+          f'batch={args.batch_size} | epochs={args.epochs} | negative={args.negative} | C={args.constraint_weight}', flush=True)
+    print(f'Validation every={args.valid_every} | log every={args.log_every} | '
+          f'early stopping={args.patience if args.patience else "off"} | valid size={args.valid_size or "full"}', flush=True)
+    if args.config_only:
+        return
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
@@ -300,14 +333,23 @@ def run(model_class):
     config = {'version': 'paper_v2', 'model': name, 'dataset': args.dataset,
               'dim': args.dim, 'norm': args.norm, 'sampling': args.sampling,
               'ent_num': data.ent_num, 'rel_num': data.rel_num}
-    print(f'Model: {name} | device={device} | dim={args.dim} | norm=L{args.norm} | '
-          f'sampling={args.sampling} | margin={args.margin} | SGD lr={args.lr} | seed={args.seed} | '
-          f'batch={args.batch_size} | epochs={args.epochs} | negative={args.negative} | C={args.constraint_weight}', flush=True)
     if not args.eval_only:
         if name == 'TransR':
             pretrain = args.pretrain or checkpoint_path('TransE', args.dataset, 'unif', args.dim)
             if not pretrain.is_file():
-                parser.error(f'缺少 TransE 预训练权重 {pretrain}。请先运行：python TransE.py --dataset {args.dataset} --dim {args.dim}')
+                if args.pretrain is not None:
+                    parser.error(f'指定的 TransE 预训练权重不存在：{pretrain}')
+                print(f'Missing {args.dim}D TransE checkpoint; automatically training it for TransR.', flush=True)
+                # WN18 的 TransE 正式实验为 20 维；TransR 必须另用 50 维预训练。
+                # 不将 TransR 自己的 margin、学习率或轮数传给 TransE。
+                subprocess.run([
+                    sys.executable, str(Path(__file__).resolve()),
+                    '--dataset', args.dataset, '--data-dir', str(args.data_dir.resolve()),
+                    '--dim', str(args.dim), '--sampling', 'unif',
+                    '--device', str(device), '--seed', str(args.seed),
+                    '--eval-batch-size', str(args.eval_batch_size),
+                    '--checkpoint', str(pretrain.resolve()), '--pretrain-only',
+                ], check=True)
             model.load_pretrained(pretrain, config, device)
             print(f'Loaded TransE pretraining: {pretrain}', flush=True)
         train = data.train.to(device)
@@ -319,7 +361,9 @@ def run(model_class):
             generator = torch.Generator().manual_seed(args.seed)
             valid = valid[torch.randperm(len(valid), generator=generator)[:args.valid_size]]
         best = (float('-inf'), -1.)
+        stale = 0
         for epoch in range(1, args.epochs + 1):
+            started = perf_counter()
             model.train()
             total_loss, count = torch.zeros((), device=device), 0
             for idx in torch.randperm(len(train), device=device).split(args.batch_size):
@@ -339,17 +383,29 @@ def run(model_class):
                 total_loss += loss.detach()
                 count += len(pos)
             if epoch % args.log_every == 0 or epoch == args.epochs:
-                print(f'Epoch {epoch:04d}/{args.epochs:04d} | loss={total_loss.item()/max(count,1):.6f}', flush=True)
+                mean_loss = total_loss.item() / max(count, 1)
+                print(f'Epoch {epoch:04d}/{args.epochs:04d} | loss={mean_loss:.6f} | '
+                      f'time={perf_counter()-started:.2f}s', flush=True)
             if epoch % args.valid_every == 0 or epoch == args.epochs:
+                print(f'Validating epoch={epoch} ({len(valid)} triples)...', flush=True)
                 val_result = evaluate(model, valid, data, device, args.eval_batch_size)
                 print_metrics(val_result, f'Validation epoch={epoch} ({len(valid)} triples)')
                 hit, mr = metrics(val_result['Raw'])
                 # TransE/TransR 论文按验证集 Raw Mean Rank 选模型，Hits@10 用作同分判据。
                 score = (-mr, hit)
+                # 早停只依据 Raw Mean Rank 是否严格下降；Hits@10 仅用于同分选权重。
+                stale = 0 if score[0] > best[0] else stale + 1
                 if score > best:
                     best = score
                     torch.save({'config': config, 'state_dict': model.state_dict(), 'epoch': epoch}, checkpoint)
                     print(f'  Best checkpoint saved: {checkpoint}', flush=True)
+                if args.patience and stale >= args.patience:
+                    print(f'Early stopping at epoch={epoch}: no Raw Mean Rank improvement '
+                          f'for {stale} validations.', flush=True)
+                    break
+        if args.pretrain_only:
+            print(f'TransE pretraining completed: {checkpoint}', flush=True)
+            return
     saved = torch.load(checkpoint, map_location=device, weights_only=True)
     if saved['config'] != config:
         raise ValueError(f'Checkpoint config differs: {saved["config"]}')
