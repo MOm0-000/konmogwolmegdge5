@@ -1,0 +1,14 @@
+
+# Model weights
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Training outputs
+checkpoints/
