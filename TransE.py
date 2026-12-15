@@ -286,10 +286,10 @@ def run(model_class):
     parser.add_argument('--epsilon', type=float, default=1e-5)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
-    parser.add_argument('--valid-every', type=int, default=100)
+    parser.add_argument('--valid-every', type=int, default=20)
     parser.add_argument('--log-every', type=int, default=100)
     parser.add_argument('--patience', type=int, default=None,
-                        help='早停耐心值（验证次数）；TransE 默认 10，其他模型默认 0（关闭）')
+                        help='早停耐心值（验证次数）；TransE 默认 15，其他模型默认 0（关闭）')
     parser.add_argument('--valid-size', type=int, default=0, help='0 表示完整验证集')
     parser.add_argument('--checkpoint', type=Path)
     parser.add_argument('--pretrain', type=Path, help='TransR 使用同维度 TransE 的新版 checkpoint')
@@ -300,7 +300,7 @@ def run(model_class):
     if args.sampling is None:
         args.sampling = DEFAULT_SAMPLING[name, args.dataset]
     if args.patience is None:
-        args.patience = 30 if name == 'TransE' else 0
+        args.patience = 15 if name == 'TransE' else 0
     if args.patience < 0:
         parser.error('patience 不能为负数')
     if args.pretrain_only and (name != 'TransE' or args.eval_only):
