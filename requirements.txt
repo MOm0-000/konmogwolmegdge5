@@ -1,0 +1,2 @@
+# Personal repository dependency list; not a course submission requirement.
+# Tested with CUDA13.0 and PyTorch 2.11.0+cu130. Install the build appropriate for your system.
